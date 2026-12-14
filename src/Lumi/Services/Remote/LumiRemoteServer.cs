@@ -104,6 +104,14 @@ public sealed class LumiRemoteServer : IAsyncDisposable
         int UnacknowledgedTailCount = 0,
         bool IsUnchanged = false);
 
+    /// <summary>What a chat's latest window projects from its live state, taken on the UI thread.</summary>
+    private readonly record struct LiveTranscript(
+        IEnumerable<ChatMessage>? Messages,
+        int UnacknowledgedTailCount,
+        string WorkingDirectory,
+        IReadOnlySet<string> RunningBackgroundToolCallIds,
+        RemoteChatStatus Status);
+
     private sealed record ActivityCapture(
         Chat Chat,
         IReadOnlyList<ChatMessage>? LoadedMessages,
@@ -2073,16 +2081,9 @@ public sealed class LumiRemoteServer : IAsyncDisposable
             if (chat is null)
                 return null;
 
-            var owner = RemoteProjector.ResolveChatOwner(_main, chatId);
-            var (liveMessages, unacknowledgedTailCount) = GetLiveTranscript(chat, owner);
+            var live = CaptureLiveTranscript(chat);
+            var (liveMessages, unacknowledgedTailCount, workingDirectory, runningBackgroundToolCallIds, status) = live;
             var settings = _dataStore.Data.Settings;
-            var workingDirectory = ChatViewModel.ResolveEffectiveWorkingDirectory(
-                _dataStore,
-                chat.ProjectId,
-                chat.WorktreePath);
-            var runningBackgroundToolCallIds =
-                (owner ?? _main.ChatVM).GetRunningBackgroundShellIds(chatId);
-            var status = RemoteProjector.BuildStatus(_dataStore, owner ?? _main.ChatVM, chat);
             if (scoped)
             {
                 status.DetailsVersion = RemoteContentVersions.StatusDetails(status);
@@ -2094,19 +2095,7 @@ public sealed class LumiRemoteServer : IAsyncDisposable
             string? version = null;
             if (beforeMessageIndex is null && _hub is { } hub)
             {
-                version = RemoteContentVersions.ComputeTranscriptVersion(
-                    _instanceId,
-                    hub.GetChatVersion(chatId),
-                    chat,
-                    liveMessages,
-                    unacknowledgedTailCount,
-                    compact,
-                    maxMessages,
-                    settings.ShowReasoning,
-                    settings.ShowToolCalls,
-                    workingDirectory,
-                    runningBackgroundToolCallIds,
-                    status);
+                version = LatestTranscriptVersion(hub, chat, live, compact, maxMessages);
                 if (string.Equals(version, knownVersion, StringComparison.Ordinal))
                 {
                     // The phone already renders exactly this projection: skip the clone, the
@@ -2400,6 +2389,42 @@ public sealed class LumiRemoteServer : IAsyncDisposable
     // ── Transcript sources ──────────────────────────────────────────────────
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, (long Version, IReadOnlySet<string> Paths)> _imagePathCache = new();
+
+    private LiveTranscript CaptureLiveTranscript(Chat chat)
+    {
+        var owner = RemoteProjector.ResolveChatOwner(_main, chat.Id);
+        var (messages, unacknowledgedTailCount) = GetLiveTranscript(chat, owner);
+        return new LiveTranscript(
+            messages,
+            unacknowledgedTailCount,
+            ChatViewModel.ResolveEffectiveWorkingDirectory(_dataStore, chat.ProjectId, chat.WorktreePath),
+            (owner ?? _main.ChatVM).GetRunningBackgroundShellIds(chat.Id),
+            RemoteProjector.BuildStatus(_dataStore, owner ?? _main.ChatVM, chat));
+    }
+
+    /// <summary>The version a read of the chat's latest window reports now. Call it on the UI thread.</summary>
+    private string LatestTranscriptVersion(
+        RemoteEventHub hub,
+        Chat chat,
+        LiveTranscript live,
+        bool compact,
+        int maxMessages)
+    {
+        var settings = _dataStore.Data.Settings;
+        return RemoteContentVersions.ComputeTranscriptVersion(
+            _instanceId,
+            hub.GetChatVersion(chat.Id),
+            chat,
+            live.Messages,
+            live.UnacknowledgedTailCount,
+            compact,
+            maxMessages,
+            settings.ShowReasoning,
+            settings.ShowToolCalls,
+            live.WorkingDirectory,
+            live.RunningBackgroundToolCallIds,
+            live.Status);
+    }
 
     private static (IEnumerable<ChatMessage>? Messages, int UnacknowledgedTailCount) GetLiveTranscript(
         Chat chat, ChatViewModel? owner)
@@ -3312,8 +3337,35 @@ public sealed class LumiRemoteServer : IAsyncDisposable
             return;
         }
 
-        await hub.UpdateSubscriptionAsync(device.DeviceId, subscription).ConfigureAwait(false);
-        await context.WriteJsonAsync("{}", cancellationToken).ConfigureAwait(false);
+        var applied = await hub.UpdateSubscriptionAsync(device.DeviceId, subscription).ConfigureAwait(false);
+
+        // Taken only now that the phone's stream carries the chat's later changes: a phone already
+        // showing this version needs no second read to know it missed nothing before that.
+        string? transcriptVersion = null;
+        if (applied
+            && subscription is
+            {
+                ReportTranscriptVersion: true,
+                IsForeground: true,
+                TranscriptInterest: RemoteTranscriptInterest.Latest,
+                ChatId: { } chatId
+            })
+        {
+            var compact = subscription.CompactTranscript;
+            var maxMessages = ResolveTranscriptWindowLimit(null, null, compact);
+            transcriptVersion = await Dispatcher.UIThread.InvokeAsync(() =>
+                _dataStore.Data.Chats.FirstOrDefault(candidate => candidate.Id == chatId) is { } chat
+                    ? LatestTranscriptVersion(hub, chat, CaptureLiveTranscript(chat), compact, maxMessages)
+                    : null);
+        }
+
+        await context.WriteJsonAsync(
+            transcriptVersion is null
+                ? "{}"
+                : JsonSerializer.Serialize(
+                    new RemoteSubscriptionResult { TranscriptVersion = transcriptVersion },
+                    RemoteJsonContext.Default.RemoteSubscriptionResult),
+            cancellationToken).ConfigureAwait(false);
     }
 
     private static RemoteEventSubscription ReadEventSubscription(RemoteHttpRequest request)
